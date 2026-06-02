@@ -2712,6 +2712,15 @@ export class PGLiteEngine implements BrainEngine {
     const offset = Math.max(0, Math.floor(opts.offset ?? 0));
     const active = opts.active ?? true;
     const sortBy = opts.sortBy ?? 'created_at';
+    const sourceParams: unknown[] = [];
+    const sourceClauses: string[] = [];
+    if (opts.sourceIds !== undefined) {
+      sourceParams.push(opts.sourceIds);
+      sourceClauses.push(`AND p.source_id = ANY($${10 + sourceParams.length}::text[])`);
+    } else if (opts.sourceId && opts.sourceId !== '__all__') {
+      sourceParams.push(opts.sourceId);
+      sourceClauses.push(`AND p.source_id = $${10 + sourceParams.length}`);
+    }
     const { rows } = await this.db.query(
       `SELECT t.*, p.slug AS page_slug
        FROM takes t
@@ -2728,6 +2737,7 @@ export class PGLiteEngine implements BrainEngine {
            OR ($6::boolean = false AND t.resolved_at IS NULL)
          )
          AND ($7::text[] IS NULL OR t.holder = ANY($7::text[]))
+         ${sourceClauses.join(' ')}
        ORDER BY
          CASE WHEN $8 = 'weight'      THEN t.weight     END DESC NULLS LAST,
          CASE WHEN $8 = 'since_date'  THEN t.since_date END DESC NULLS LAST,
@@ -2744,6 +2754,7 @@ export class PGLiteEngine implements BrainEngine {
         sortBy,
         limit,
         offset,
+        ...sourceParams,
       ]
     );
     return rows.map((r) => takeRowToTake(r as Record<string, unknown>));
@@ -2751,9 +2762,18 @@ export class PGLiteEngine implements BrainEngine {
 
   async searchTakes(
     query: string,
-    opts: { limit?: number; takesHoldersAllowList?: string[] } = {},
+    opts: SearchOpts & { takesHoldersAllowList?: string[] } = {},
   ): Promise<TakeHit[]> {
     const limit = clampSearchLimit(opts.limit, 30, 100);
+    const sourceParams: unknown[] = [];
+    const sourceClauses: string[] = [];
+    if (opts.sourceIds !== undefined) {
+      sourceParams.push(opts.sourceIds);
+      sourceClauses.push(`AND p.source_id = ANY($${3 + sourceParams.length}::text[])`);
+    } else if (opts.sourceId && opts.sourceId !== '__all__') {
+      sourceParams.push(opts.sourceId);
+      sourceClauses.push(`AND p.source_id = $${3 + sourceParams.length}`);
+    }
     const { rows } = await this.db.query(
       `SELECT t.id AS take_id, t.page_id, p.slug AS page_slug, t.row_num,
               t.claim, t.kind, t.holder, t.weight,
@@ -2763,19 +2783,29 @@ export class PGLiteEngine implements BrainEngine {
        WHERE t.active
          AND t.claim % $1
          AND ($2::text[] IS NULL OR t.holder = ANY($2::text[]))
+         ${sourceClauses.join(' ')}
        ORDER BY score DESC, t.weight DESC
        LIMIT $3`,
-      [query, opts.takesHoldersAllowList ?? null, limit]
+      [query, opts.takesHoldersAllowList ?? null, limit, ...sourceParams]
     );
     return rows as unknown as TakeHit[];
   }
 
   async searchTakesVector(
     embedding: Float32Array,
-    opts: { limit?: number; takesHoldersAllowList?: string[] } = {},
+    opts: SearchOpts & { takesHoldersAllowList?: string[] } = {},
   ): Promise<TakeHit[]> {
     const limit = clampSearchLimit(opts.limit, 30, 100);
     const vec = `[${Array.from(embedding).join(',')}]`;
+    const sourceParams: unknown[] = [];
+    const sourceClauses: string[] = [];
+    if (opts.sourceIds !== undefined) {
+      sourceParams.push(opts.sourceIds);
+      sourceClauses.push(`AND p.source_id = ANY($${3 + sourceParams.length}::text[])`);
+    } else if (opts.sourceId && opts.sourceId !== '__all__') {
+      sourceParams.push(opts.sourceId);
+      sourceClauses.push(`AND p.source_id = $${3 + sourceParams.length}`);
+    }
     const { rows } = await this.db.query(
       `SELECT t.id AS take_id, t.page_id, p.slug AS page_slug, t.row_num,
               t.claim, t.kind, t.holder, t.weight,
@@ -2785,9 +2815,10 @@ export class PGLiteEngine implements BrainEngine {
        WHERE t.active
          AND t.embedding IS NOT NULL
          AND ($2::text[] IS NULL OR t.holder = ANY($2::text[]))
+         ${sourceClauses.join(' ')}
        ORDER BY t.embedding <=> $1::vector
        LIMIT $3`,
-      [vec, opts.takesHoldersAllowList ?? null, limit]
+      [vec, opts.takesHoldersAllowList ?? null, limit, ...sourceParams]
     );
     return rows as unknown as TakeHit[];
   }
@@ -2955,6 +2986,13 @@ export class PGLiteEngine implements BrainEngine {
       params.push(opts.domainPrefix + '%');
       clauses.push(`AND EXISTS (SELECT 1 FROM pages p WHERE p.id = takes.page_id AND p.slug LIKE $${params.length})`);
     }
+    if (opts.sourceIds !== undefined) {
+      params.push(opts.sourceIds);
+      clauses.push(`AND EXISTS (SELECT 1 FROM pages p WHERE p.id = takes.page_id AND p.source_id = ANY($${params.length}::text[]))`);
+    } else if (opts.sourceId && opts.sourceId !== '__all__') {
+      params.push(opts.sourceId);
+      clauses.push(`AND EXISTS (SELECT 1 FROM pages p WHERE p.id = takes.page_id AND p.source_id = $${params.length})`);
+    }
     if (opts.since !== undefined) { params.push(opts.since); clauses.push(`AND since_date >= $${params.length}`); }
     if (opts.until !== undefined) { params.push(opts.until); clauses.push(`AND since_date <= $${params.length}`); }
     if (allowList !== undefined) { params.push(allowList); clauses.push(`AND holder = ANY($${params.length}::text[])`); }
@@ -2988,6 +3026,13 @@ export class PGLiteEngine implements BrainEngine {
     const params: unknown[] = [bucketSize, maxIdx];
     const clauses: string[] = [];
     if (opts.holder !== undefined) { params.push(opts.holder); clauses.push(`AND holder = $${params.length}`); }
+    if (opts.sourceIds !== undefined) {
+      params.push(opts.sourceIds);
+      clauses.push(`AND EXISTS (SELECT 1 FROM pages p WHERE p.id = takes.page_id AND p.source_id = ANY($${params.length}::text[]))`);
+    } else if (opts.sourceId && opts.sourceId !== '__all__') {
+      params.push(opts.sourceId);
+      clauses.push(`AND EXISTS (SELECT 1 FROM pages p WHERE p.id = takes.page_id AND p.source_id = $${params.length})`);
+    }
     if (allowList !== undefined) { params.push(allowList); clauses.push(`AND holder = ANY($${params.length}::text[])`); }
     const where = clauses.join(' ');
     // NUMERIC casts for exact decimal arithmetic — keeps PGLite + Postgres

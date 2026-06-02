@@ -47,6 +47,9 @@ export interface RunThinkOpts {
   until?: string;
   /** When set, MCP-bound calls forward this to the gather phase (server-side filter). */
   takesHoldersAllowList?: string[];
+  /** Source scope for multi-source brains. `sourceIds` wins over `sourceId`. */
+  sourceId?: string;
+  sourceIds?: string[];
   /** Inject an LLM client (for tests). Defaults to a fresh Anthropic SDK client. */
   client?: ThinkLLMClient;
   /** Inject a question-embedding function. When omitted, vector takes search is skipped. */
@@ -188,6 +191,8 @@ export async function runThink(
     question: opts.question,
     anchor: opts.anchor,
     questionEmbedding,
+    sourceId: opts.sourceId,
+    sourceIds: opts.sourceIds,
     takesHoldersAllowList: opts.takesHoldersAllowList,
   });
 

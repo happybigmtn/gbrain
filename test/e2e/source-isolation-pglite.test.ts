@@ -20,6 +20,9 @@ import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
 import { resetPgliteState } from '../helpers/reset-pglite.ts';
 
 let engine: PGLiteEngine;
+let defaultAliceId: number;
+let srcBAliceId: number;
+let srcBBobId: number;
 
 beforeAll(async () => {
   engine = new PGLiteEngine();
@@ -43,13 +46,14 @@ beforeEach(async () => {
   // upsertChunks is needed because searchKeyword scans content_chunks, not
   // pages.compiled_truth directly. Each page gets one chunk that mirrors
   // its compiled_truth so search-by-keyword has something to find.
-  await engine.putPage('people/alice', {
+  const aliceA = await engine.putPage('people/alice', {
     type: 'person',
     title: 'Alice Source-A',
     compiled_truth: 'Alice works on widgets in source A. Important context here.',
     timeline: '',
     frontmatter: {},
   }, { sourceId: 'default' });
+  defaultAliceId = aliceA.id;
   await engine.upsertChunks('people/alice', [{
     chunk_index: 0,
     chunk_text: 'Alice works on widgets in source A. Important context here.',
@@ -57,13 +61,14 @@ beforeEach(async () => {
     token_count: 12,
   }], { sourceId: 'default' });
 
-  await engine.putPage('people/alice', {
+  const aliceB = await engine.putPage('people/alice', {
     type: 'person',
     title: 'Alice Source-B',
     compiled_truth: 'Alice works on gadgets in source B. Important context here.',
     timeline: '',
     frontmatter: {},
   }, { sourceId: 'src-b' });
+  srcBAliceId = aliceB.id;
   await engine.upsertChunks('people/alice', [{
     chunk_index: 0,
     chunk_text: 'Alice works on gadgets in source B. Important context here.',
@@ -71,19 +76,49 @@ beforeEach(async () => {
     token_count: 12,
   }], { sourceId: 'src-b' });
 
-  await engine.putPage('people/bob', {
+  const bobB = await engine.putPage('people/bob', {
     type: 'person',
     title: 'Bob Source-B Only',
     compiled_truth: 'Bob lives only in source B. Important context here.',
     timeline: '',
     frontmatter: {},
   }, { sourceId: 'src-b' });
+  srcBBobId = bobB.id;
   await engine.upsertChunks('people/bob', [{
     chunk_index: 0,
     chunk_text: 'Bob lives only in source B. Important context here.',
     chunk_source: 'compiled_truth',
     token_count: 11,
   }], { sourceId: 'src-b' });
+
+  await engine.addTakesBatch([
+    {
+      page_id: defaultAliceId,
+      row_num: 1,
+      claim: 'Default Alice widget bet should stay in source A',
+      kind: 'bet',
+      holder: 'world',
+      weight: 0.8,
+    },
+    {
+      page_id: srcBAliceId,
+      row_num: 1,
+      claim: 'Source B Alice gadget bet should stay in source B',
+      kind: 'bet',
+      holder: 'world',
+      weight: 0.2,
+    },
+    {
+      page_id: srcBBobId,
+      row_num: 1,
+      claim: 'Source B Bob gadget hunch should stay in source B',
+      kind: 'hunch',
+      holder: 'world',
+      weight: 0.7,
+    },
+  ]);
+  await engine.resolveTake(defaultAliceId, 1, { quality: 'correct', resolvedBy: 'test' });
+  await engine.resolveTake(srcBAliceId, 1, { quality: 'incorrect', resolvedBy: 'test' });
 });
 
 describe('v0.34.1 source-isolation regression (#861)', () => {
@@ -263,5 +298,87 @@ describe('v0.34.1 source-isolation regression (#861)', () => {
     for (const r of rows) {
       expect(r.source_id).toBe('default');
     }
+  });
+
+  test('takes_list with sourceId scopes same-slug pages', async () => {
+    const takes = await engine.listTakes({ page_slug: 'people/alice', sourceId: 'src-b' });
+    expect(takes).toHaveLength(1);
+    expect(takes[0].page_id).toBe(srcBAliceId);
+    expect(takes[0].claim).toContain('source B');
+  });
+
+  test('takes_search with sourceIds returns only federated sources', async () => {
+    const defaultOnly = await engine.searchTakes('Source B Alice', { sourceIds: ['default'] });
+    expect(defaultOnly).toHaveLength(0);
+
+    const srcBOnly = await engine.searchTakes('Source B Alice', { sourceIds: ['src-b'] });
+    expect(srcBOnly.length).toBeGreaterThan(0);
+    for (const hit of srcBOnly) {
+      expect(hit.page_slug === 'people/alice' || hit.page_slug === 'people/bob').toBe(true);
+      expect(hit.claim).toContain('Source B');
+    }
+  });
+
+  test('takes_scorecard and takes_calibration honor source scope', async () => {
+    const defaultCard = await engine.getScorecard({ sourceId: 'default' }, undefined);
+    expect(defaultCard.total_bets).toBe(1);
+    expect(defaultCard.correct).toBe(1);
+    expect(defaultCard.incorrect).toBe(0);
+
+    const srcBCard = await engine.getScorecard({ sourceId: 'src-b' }, undefined);
+    expect(srcBCard.total_bets).toBe(1);
+    expect(srcBCard.correct).toBe(0);
+    expect(srcBCard.incorrect).toBe(1);
+
+    const defaultBuckets = await engine.getCalibrationCurve({ sourceId: 'default' }, undefined);
+    expect(defaultBuckets.reduce((sum, b) => sum + b.n, 0)).toBe(1);
+    const srcBBuckets = await engine.getCalibrationCurve({ sourceId: 'src-b' }, undefined);
+    expect(srcBBuckets.reduce((sum, b) => sum + b.n, 0)).toBe(1);
+  });
+
+  test('takes MCP handlers thread ctx.sourceId and ctx.auth.allowedSources', async () => {
+    const { operations } = await import('../../src/core/operations.ts');
+    const takesList = operations.find(o => o.name === 'takes_list');
+    const takesSearch = operations.find(o => o.name === 'takes_search');
+    const takesScorecard = operations.find(o => o.name === 'takes_scorecard');
+    const takesCalibration = operations.find(o => o.name === 'takes_calibration');
+    expect(takesList).toBeDefined();
+    expect(takesSearch).toBeDefined();
+    expect(takesScorecard).toBeDefined();
+    expect(takesCalibration).toBeDefined();
+
+    const ctx = {
+      engine,
+      config: { engine: 'pglite' as const },
+      logger: { info: () => {}, warn: () => {}, error: () => {} },
+      dryRun: false,
+      remote: true,
+      sourceId: 'src-b',
+    };
+
+    const listed = await takesList!.handler(ctx as any, { page_slug: 'people/alice' }) as Array<{ page_id: number }>;
+    expect(listed).toHaveLength(1);
+    expect(listed[0].page_id).toBe(srcBAliceId);
+
+    const searched = await takesSearch!.handler(ctx as any, { query: 'Source B Alice' }) as Array<{ claim: string }>;
+    expect(searched.length).toBeGreaterThan(0);
+    expect(searched.every(row => row.claim.includes('Source B'))).toBe(true);
+
+    const federatedCtx = {
+      ...ctx,
+      sourceId: 'default',
+      auth: {
+        token: 'test',
+        clientId: 'test',
+        scopes: ['read'],
+        sourceId: 'default',
+        allowedSources: ['default', 'src-b'],
+      },
+    };
+    const card = await takesScorecard!.handler(federatedCtx as any, {}) as { total_bets: number };
+    expect(card.total_bets).toBe(2);
+
+    const buckets = await takesCalibration!.handler(ctx as any, {}) as Array<{ n: number }>;
+    expect(buckets.reduce((sum, bucket) => sum + bucket.n, 0)).toBe(1);
   });
 });

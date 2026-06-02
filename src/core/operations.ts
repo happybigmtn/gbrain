@@ -1285,6 +1285,7 @@ const takes_list: Operation = {
       sortBy: p.sort_by as never,
       limit: p.limit as number | undefined,
       offset: p.offset as number | undefined,
+      ...sourceScopeOpts(ctx),
       // Per-token allow-list — server-side filter for MCP-bound calls.
       // Local CLI callers leave takesHoldersAllowList unset and see all holders.
       takesHoldersAllowList: ctx.takesHoldersAllowList,
@@ -1304,6 +1305,7 @@ const takes_search: Operation = {
   handler: async (ctx, p) => {
     return ctx.engine.searchTakes(p.query as string, {
       limit: p.limit as number | undefined,
+      ...sourceScopeOpts(ctx),
       takesHoldersAllowList: ctx.takesHoldersAllowList,
     });
   },
@@ -1335,6 +1337,7 @@ const takes_scorecard: Operation = {
         domainPrefix: p.domain_prefix as string | undefined,
         since: p.since as string | undefined,
         until: p.until as string | undefined,
+        ...sourceScopeOpts(ctx),
       },
       ctx.takesHoldersAllowList,
     );
@@ -1359,6 +1362,7 @@ const takes_calibration: Operation = {
       {
         holder: p.holder as string | undefined,
         bucketSize: p.bucket_size as number | undefined,
+        ...sourceScopeOpts(ctx),
       },
       ctx.takesHoldersAllowList,
     );
@@ -1396,6 +1400,7 @@ const think: Operation = {
       model: p.model ? String(p.model) : undefined,
       since: p.since ? String(p.since) : undefined,
       until: p.until ? String(p.until) : undefined,
+      ...sourceScopeOpts(ctx),
       takesHoldersAllowList: ctx.takesHoldersAllowList,
     });
 
