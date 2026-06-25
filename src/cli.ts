@@ -167,6 +167,7 @@ async function main() {
     // routed path. Date → ISO string; bigint → string (postgres.js shape);
     // Buffer → object. Microsecond-cost; eliminates a whole drift bug class.
     const result = JSON.parse(JSON.stringify(rawResult));
+    await maybePrintEmptySourceHint(engine, op.name, params, ctx, result);
     const output = formatResult(op.name, result);
     if (output) process.stdout.write(output);
   } catch (e: unknown) {
@@ -520,6 +521,42 @@ async function makeContext(engine: BrainEngine, params: Record<string, unknown>)
     // every transport.
     sourceId: sourceId ?? 'default',
   };
+}
+
+const EMPTY_SOURCE_HINT_OPS = new Set(['list_pages', 'search', 'query']);
+
+function hasExplicitSourceParam(params: Record<string, unknown>): boolean {
+  return typeof params.source === 'string' && params.source.length > 0
+    || typeof params.source_id === 'string' && params.source_id.length > 0;
+}
+
+async function maybePrintEmptySourceHint(
+  engine: BrainEngine,
+  opName: string,
+  params: Record<string, unknown>,
+  ctx: OperationContext,
+  result: unknown,
+): Promise<void> {
+  if (!EMPTY_SOURCE_HINT_OPS.has(opName)) return;
+  if (!Array.isArray(result) || result.length !== 0) return;
+  if (hasExplicitSourceParam(params)) return;
+
+  try {
+    const sourceId = ctx.sourceId || 'default';
+    const sourcePages = await engine.listPages({ limit: 1, sourceId });
+    if (sourcePages.length > 0) return;
+
+    const anyPages = await engine.listPages({ limit: 1 });
+    if (anyPages.length === 0) return;
+
+    process.stderr.write(
+      `0 results in source ${sourceId} (0 pages). Try \`gbrain sources list\` to see all sources,\n` +
+      'or pass --source default to use the global tenant.\n',
+    );
+  } catch {
+    // Advisory only. Never make a successful read command fail because the
+    // hint path could not inspect source counts.
+  }
 }
 
 function formatResult(opName: string, result: unknown): string {

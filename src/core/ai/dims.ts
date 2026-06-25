@@ -108,7 +108,16 @@ export function dimsProviderOptions(
     case 'native-anthropic':
       // Anthropic has no embedding model.
       return undefined;
-    case 'openai-compatible':
+    case 'openai-compatible': {
+      // Normalize provider-prefixed ids (e.g. a LiteLLM/proxy route exposing
+      // OpenAI as "openai/text-embedding-3-large") to the bare model name so
+      // the family checks below still fire. The proxy forwards the bare name
+      // to the upstream provider; without this, dimension passthrough is
+      // silently dropped and the provider returns its native width (3072 for
+      // text-embedding-3-large), tripping the gateway's dim-mismatch guard.
+      const baseModelId = modelId.includes('/')
+        ? modelId.slice(modelId.lastIndexOf('/') + 1)
+        : modelId;
       // ZE zembed-1 — flexible Matryoshka dims + asymmetric input_type.
       // Lives BEFORE the generic openai-compatible fall-through to avoid
       // sending input_type to providers (Azure/DashScope/Zhipu) that
@@ -164,7 +173,7 @@ export function dimsProviderOptions(
       // for `-large`, 1536 for `-small`); without `dimensions`, brains
       // configured for a smaller width (e.g. 1536) hard-fail at first embed.
       // Azure/OpenAI-compat embeddings are symmetric — inputType ignored.
-      if (modelId.startsWith('text-embedding-3')) {
+      if (baseModelId.startsWith('text-embedding-3')) {
         return { openaiCompatible: { dimensions: dims } };
       }
       // DashScope text-embedding-v3 (Matryoshka 64-1024) and Zhipu
@@ -172,7 +181,7 @@ export function dimsProviderOptions(
       // OpenAI-compat path. Without this, user-selected non-default dims are
       // silently ignored and the provider returns its default size.
       // Symmetric retrieval — inputType ignored.
-      if (modelId === 'text-embedding-v3' || modelId === 'embedding-3') {
+      if (baseModelId === 'text-embedding-v3' || baseModelId === 'embedding-3') {
         return { openaiCompatible: { dimensions: dims } };
       }
       // MiniMax embo-01 takes a `type: 'db' | 'query'` field for asymmetric
@@ -180,9 +189,10 @@ export function dimsProviderOptions(
       // into the new inputType seam is a follow-up (see plan's deferred
       // section "Fix MiniMax embo-01 asymmetry"). When fixed: map
       // inputType==='query' → type:'query', else 'db'.
-      if (modelId === 'embo-01') {
+      if (baseModelId === 'embo-01') {
         return { openaiCompatible: { type: 'db' } };
       }
       return undefined;
+    }
   }
 }

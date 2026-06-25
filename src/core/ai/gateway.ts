@@ -179,6 +179,31 @@ export class ZeroEntropyResponseTooLargeError extends Error {
   }
 }
 
+// MiniMax embo-01 is fixed 1536-dim. 256 MB is "unambiguously not a real
+// MiniMax response" given 1536 × 4 bytes × 16K embeddings ≈ 100 MB raw.
+const MAX_MINIMAX_RESPONSE_BYTES = 256 * 1024 * 1024;
+
+export class MiniMaxResponseTooLargeError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'MiniMaxResponseTooLargeError';
+  }
+}
+
+/**
+ * MiniMax signals errors via `base_resp.status_code != 0` on an HTTP-200
+ * response (e.g. 2049 "invalid api key", 2013 "invalid params", 1002/1039
+ * rate limit). Without this, the openai-compatible adapter sees a body with
+ * no `data` array and fails opaquely with "Invalid JSON response". The shim
+ * raises this so the real MiniMax message reaches the user / embed command.
+ */
+export class MiniMaxApiError extends Error {
+  constructor(public statusCode: number, public statusMsg: string) {
+    super(`MiniMax embedding error ${statusCode}: ${statusMsg}`);
+    this.name = 'MiniMaxApiError';
+  }
+}
+
 // ---- Unified auth resolution (D12=A) ----
 //
 // Pre-v0.32, openai-compatible auth was duplicated across instantiateEmbedding,
@@ -878,6 +903,122 @@ const zeroEntropyCompatFetch = (async (input: RequestInfo | URL, init?: RequestI
   }
 }) as unknown as typeof fetch;
 
+/**
+ * MiniMax (海螺AI) compatibility shim. MiniMax's embeddings endpoint is NOT
+ * OpenAI-compatible at the wire level despite the recipe's openai-compatible
+ * tier:
+ *  - Body: AI SDK sends `{ model, input: string[], type }`; MiniMax wants
+ *    `{ model, texts: string[], type: 'db' | 'query' }`. Translate
+ *    `input → texts`, keep `type` (dims.ts injects `type:'db'`), and drop the
+ *    OpenAI-only `encoding_format` / `dimensions` fields embo-01 rejects.
+ *  - Response: MiniMax returns `{ vectors: number[][], base_resp:
+ *    { status_code, status_msg }, total_tokens? }`. The SDK's openai-compatible
+ *    Zod schema expects `{ data: [{ embedding, index }], usage: { prompt_tokens,
+ *    total_tokens } }`. Rewrite both shapes.
+ *  - Errors: MiniMax returns HTTP 200 even on failure and encodes the real
+ *    error in `base_resp.status_code != 0`. Raise MiniMaxApiError so the
+ *    message ("invalid api key", "rate limit exceeded(RPM)") surfaces instead
+ *    of a downstream "Invalid JSON response".
+ *
+ * Layer 1 / Layer 2 OOM caps mirror the Voyage/ZeroEntropy shims; embo-01
+ * returns float[] arrays so Layer 2 counts elements × 4 bytes.
+ *
+ * Note: this recipe's `base_url_default` (api.minimaxi.com) is the
+ * international OpenAI-compatible host; keys minted on api.minimax.io must set
+ * `cfg.base_urls.minimax = 'https://api.minimax.io/v1'`. The native wire shape
+ * is identical on both hosts, so a single shim serves both. MINIMAX_GROUP_ID
+ * (org-scoped accounts that require GroupId as a query param) is a follow-up.
+ */
+const minimaxCompatFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+  // OUTBOUND: translate OpenAI {input,...} → MiniMax native {texts, type}.
+  if (init?.body && typeof init.body === 'string') {
+    try {
+      const parsed = JSON.parse(init.body);
+      if (parsed && typeof parsed === 'object') {
+        if ('input' in parsed && !('texts' in parsed)) {
+          const inp = parsed.input;
+          parsed.texts = Array.isArray(inp) ? inp : [inp];
+          delete parsed.input;
+        }
+        // type: 'db' (indexing) | 'query'. dims.ts threads 'db' today; default
+        // to 'db' so symmetric retrieval is correct even if it's absent.
+        if (parsed.type !== 'db' && parsed.type !== 'query') parsed.type = 'db';
+        // embo-01 is fixed 1536-dim and rejects these OpenAI-only fields.
+        delete parsed.encoding_format;
+        delete parsed.dimensions;
+        const headers = new Headers(init.headers ?? {});
+        headers.delete('content-length');
+        init = { ...init, body: JSON.stringify(parsed), headers };
+      }
+    } catch {
+      // Body wasn't JSON — pass through untouched.
+    }
+  }
+
+  const resp = await fetch(input, init);
+  if (!resp.ok) return resp;
+  const ct = resp.headers.get('content-type') ?? '';
+  if (!ct.toLowerCase().includes('application/json')) return resp;
+
+  // Layer 1 OOM cap (Content-Length pre-check) before parsing the body.
+  const contentLengthHeader = resp.headers.get('content-length');
+  if (contentLengthHeader) {
+    const len = parseInt(contentLengthHeader, 10);
+    if (Number.isFinite(len) && len > MAX_MINIMAX_RESPONSE_BYTES) {
+      throw new MiniMaxResponseTooLargeError(
+        `MiniMax response Content-Length=${len} exceeds ` +
+        `${MAX_MINIMAX_RESPONSE_BYTES} bytes — likely compromised endpoint`,
+      );
+    }
+  }
+
+  // INBOUND: surface MiniMax API errors (HTTP 200 + base_resp.status_code != 0),
+  // then rewrite {vectors} → {data:[{embedding,index}]} + synthesize usage.
+  try {
+    const json: any = await resp.clone().json();
+    if (!json || typeof json !== 'object') return resp;
+    const sc = json.base_resp?.status_code;
+    if (typeof sc === 'number' && sc !== 0) {
+      throw new MiniMaxApiError(sc, String(json.base_resp?.status_msg ?? 'unknown'));
+    }
+    if (Array.isArray(json.vectors) && !Array.isArray(json.data)) {
+      for (const v of json.vectors) {
+        if (Array.isArray(v)) {
+          const estBytes = v.length * 4;
+          if (estBytes > MAX_MINIMAX_RESPONSE_BYTES) {
+            throw new MiniMaxResponseTooLargeError(
+              `MiniMax embedding exceeds ${MAX_MINIMAX_RESPONSE_BYTES} bytes ` +
+              `(estimated ${estBytes} from ${v.length} floats)`,
+            );
+          }
+        }
+      }
+      json.data = json.vectors.map((v: any, i: number) => ({
+        object: 'embedding',
+        embedding: Array.isArray(v) ? v : [],
+        index: i,
+      }));
+      delete json.vectors;
+      // SDK requires usage.prompt_tokens when usage is present. MiniMax reports
+      // total_tokens at the top level (when it reports at all).
+      const tt = typeof json.total_tokens === 'number' ? json.total_tokens : 0;
+      json.usage = { prompt_tokens: tt, total_tokens: tt };
+      return new Response(JSON.stringify(json), {
+        status: resp.status,
+        statusText: resp.statusText,
+        headers: resp.headers,
+      });
+    }
+    return resp;
+  } catch (err) {
+    // OOM-cap and API-error throws MUST propagate (matches the Voyage/ZE
+    // instanceof-rethrow pattern). Other parse failures fall back to resp.
+    if (err instanceof MiniMaxResponseTooLargeError) throw err;
+    if (err instanceof MiniMaxApiError) throw err;
+    return resp;
+  }
+}) as unknown as typeof fetch;
+
 async function resolveEmbeddingProvider(modelStr: string): Promise<{ model: any; recipe: Recipe; modelId: string }> {
   const { parsed, recipe } = resolveRecipe(modelStr);
   assertTouchpoint(recipe, 'embedding', parsed.modelId, getExtendedModelsForProvider(parsed.providerId));
@@ -939,6 +1080,8 @@ function instantiateEmbedding(recipe: Recipe, modelId: string, cfg: AIGatewayCon
           ? voyageCompatFetch
           : recipe.id === 'zeroentropyai'
           ? zeroEntropyCompatFetch
+          : recipe.id === 'minimax'
+          ? minimaxCompatFetch
           : undefined);
       const client = createOpenAICompatible({
         name: recipe.id,
